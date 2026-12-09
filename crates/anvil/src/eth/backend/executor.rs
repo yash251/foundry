@@ -588,7 +588,8 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
     ///
     /// This is the shared core of mining and pending-block construction. `context` returns the
     /// network context of a candidate, and `rollback_context` undoes it when the candidate is not
-    /// included.
+    /// included. A transient fork error aborts the block, because skipping the transaction would
+    /// leave it out only because state could not be read at the moment.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(crate) fn execute_pool_transactions(
         &mut self,
@@ -601,7 +602,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         ) -> Result<(), InvalidTransactionError>,
         context: &mut dyn FnMut(&PoolTransaction<FoundryTxEnvelope>) -> TxContext,
         rollback_context: &mut dyn FnMut(),
-    ) -> ExecutedPoolTransactions<FoundryTxEnvelope> {
+    ) -> Result<ExecutedPoolTransactions<FoundryTxEnvelope>, BlockchainError> {
         let gas_limit = self.evm.block().gas_limit.saturating_to::<u64>();
         let timestamp = self.evm.block().timestamp;
 
@@ -625,6 +626,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
 
             let account = match self.account(sender) {
                 Ok(account) => account,
+                Err(err) if err.is_transient_fork_error() => return Err(err),
                 Err(err) => {
                     trace!(target: "backend", ?err, "db error for tx {:?}, skipping", pool_tx.hash());
                     unavailable_markers.extend(pool_tx.provides.iter().cloned());
@@ -639,6 +641,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                     let slot = NonceManager::new().nonces[sender][tx.tx().nonce_key].slot();
                     match self.storage(NONCE_PRECOMPILE_ADDRESS, slot) {
                         Ok(nonce) => Some(nonce.saturating_to::<u64>()),
+                        Err(err) if err.is_transient_fork_error() => return Err(err),
                         Err(err) => {
                             trace!(target: "backend", ?err, "db error for tx {:?}, skipping", pool_tx.hash());
                             unavailable_markers.extend(pool_tx.provides.iter().cloned());
@@ -741,6 +744,9 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 }
                 Err(err) => {
                     rollback_context();
+                    if err.is_transient_fork_error() {
+                        return Err(err);
+                    }
                     unavailable_markers.extend(pool_tx.provides.iter().cloned());
                     if matches!(err, BlockchainError::InvalidTransaction(_)) {
                         warn!(target: "backend", "Skipping invalid tx [{:?}]: {}", pool_tx.hash(), err);
@@ -752,14 +758,14 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             }
         }
 
-        ExecutedPoolTransactions {
+        Ok(ExecutedPoolTransactions {
             included,
             stale,
             invalid,
             not_yet_valid,
             tx_info,
             txs: transactions,
-        }
+        })
     }
 }
 
