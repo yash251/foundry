@@ -172,7 +172,8 @@ jobs:
         working-directory: editors/vscode
         run: |
           npm ci
-          npm run bundle
+          # Regenerate only stale bundles; Node's zlib may re-encode unchanged JavaScript.
+          npm run bundle:check || npm run bundle
 
       - name: Collect bundle
         env:
